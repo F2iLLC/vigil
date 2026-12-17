@@ -257,10 +257,8 @@ def _work_new(text):
 
     def counting(t, start):
         nonlocal total
-        found = orig(t, start)
-        end = found[start]  # the scan stops at this brace's close, if any
-        total += (len(t) - start) if end == -1 else (end - start + 1)
-        return found
+        total += len(t) - start  # since #169 each scan reads t[start:]
+        return orig(t, start)
 
     reviewer._scan_braces = counting
     try:
