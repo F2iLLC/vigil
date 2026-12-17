@@ -33,45 +33,52 @@ INITIAL_BACKOFF = 5  # seconds
 
 
 def _scan_braces(text: str, start: int) -> dict[int, int]:
-    """One string-aware pass from the brace at ``start``.
+    """Fresh-scan answers for every '{' at or after ``start``, in one pass.
 
-    Maps every '{' seen outside a string to the index of its closing brace,
-    or -1 if it never closes; stops once the brace at ``start`` closes. Each
-    entry equals what a fresh scan from that brace would return: such a scan
-    also starts outside a string, so it walks the same states with depth
-    offset by a constant (F2iLLC/vigil#156).
+    Maps each '{' at index >= ``start`` to what a fresh string-aware scan
+    started at that brace would return: the index of its closing brace, or -1
+    if it never closes. That holds even for a brace another scan would see
+    inside a string, which is what keeps the work linear (F2iLLC/vigil#169).
+
+    The string state machine has three states (outside a string, inside one,
+    inside one right after a backslash), and the state at ``i + 1`` depends
+    only on the state at ``i`` and ``text[i]``. So walk backwards once, keeping
+    for each state at ``i`` the index of the first '}' that would take a scan
+    in that state below its starting depth (-1 if none). A fresh scan from the
+    '{' at ``i`` is outside a string at ``i + 1``, so its close is that value
+    for "outside" at ``i + 1``. Cost: one pass over ``text[start:]``.
     """
+    n = len(text)
+    # out_close[i]: first unmatched '}' for a scan outside a string at i.
+    out_close = [-1] * (n + 1)
+    in_next = -1  # same, for a scan inside a string at i + 1
+    esc_next = -1  # same, inside a string right after a backslash at i + 1
     matches: dict[int, int] = {}
-    stack: list[int] = []
-    in_string = False
-    escaped = False
-    for i in range(start, len(text)):
+    for i in range(n - 1, start - 1, -1):
         ch = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-        elif ch == '"':
-            in_string = True
-        elif ch == "{":
-            stack.append(i)
-        elif ch == "}":
-            matches[stack.pop()] = i
-            if not stack:
-                break
-    for pos in stack:
-        matches[pos] = -1
+        esc_here = in_next
+        if ch == '"':
+            in_here = out_close[i + 1]
+            out_close[i] = in_next
+        else:
+            in_here = esc_next if ch == "\\" else in_next
+            if ch == "}":
+                out_close[i] = i
+            elif ch == "{":
+                close = out_close[i + 1]
+                matches[i] = close
+                out_close[i] = -1 if close == -1 else out_close[close + 1]
+            else:
+                out_close[i] = out_close[i + 1]
+        in_next, esc_next = in_here, esc_here
     return matches
 
 
 def _matching_brace(text: str, start: int, cache: dict[int, int] | None = None) -> int:
     """Index of the brace closing the one at ``start`` (string-aware), or -1.
 
-    With ``cache``, reuse a previous scan's answer when that scan saw this
-    brace outside a string; otherwise scan once and remember every brace.
+    With ``cache``, reuse a previous scan's answers: a scan from ``s`` answers
+    every brace at or after ``s``, so callers moving forward scan only once.
     """
     if cache is None:
         return _scan_braces(text, start)[start]
@@ -161,11 +168,12 @@ def _parse_json_response(text: str) -> dict:
     # verdict word ('decision', 'findings', 'approve', 'request_changes',
     # 'block' as a whole word, any case); otherwise it raises (F2iLLC/vigil#152).
     #
-    # The scan is single-pass (F2iLLC/vigil#156): one string-aware scan records
-    # the matching close (or -1) of every brace it sees outside a string, and
-    # later braces reuse that answer; a brace a cached scan saw inside a string
-    # is rescanned from itself, so results match a fresh per-brace scan
-    # exactly. raw_decode is skipped at a brace where it must fail at its first
+    # The scan is single-pass (F2iLLC/vigil#156, #169): at the first brace that
+    # fails to decode, one backward string-aware pass records, for every brace
+    # from there to the end, exactly what a fresh scan from that brace would
+    # return, including braces an earlier scan would see inside a string. Later
+    # braces only read that cache, so total brace-scan work is one pass over
+    # the text for every input. raw_decode is skipped at a brace where it must fail at its first
     # token, and the prose check reads in place instead of copying the suffix.
     decoder = json.JSONDecoder()
     matches: dict[int, int] = {}

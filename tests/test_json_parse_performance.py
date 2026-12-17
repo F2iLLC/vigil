@@ -110,7 +110,7 @@ def _outcome(fn, text):
     try:
         return ("ok", fn(text))
     except json.JSONDecodeError as exc:
-        return ("err", exc.msg)
+        return ("err", exc.msg, exc.pos, exc.lineno, exc.colno)
 
 
 def _disagreements(candidate, corpus):
@@ -157,6 +157,9 @@ _PIECES = [
     "{word", "{ word", "{key: v", "{1", "{'a'", '{"a"', "{[", "{,", "{}", "{x}",
     "{not: valid, json}", "{approved-looking", "verdict:", "```", "```json", "é", "\t",
 ]
+# #169: a quote right after a matched group puts later braces inside a string
+# for a scan started at the unclosed brace before the group.
+_QUOTE_AFTER_GROUP = ['{w {x} \\" ', '{w {x} " ', '{w {x}"', '{a {b} \\" {c} " ']
 
 
 def _gen_one(rng: random.Random) -> str:
@@ -171,6 +174,8 @@ def _gen_one(rng: random.Random) -> str:
             parts.append(rng.choice(_TRUNCATED))
         elif r < 0.94:
             parts.append(rng.choice(NAMED_CASES))
+        elif r < 0.97:
+            parts.append(rng.choice(_QUOTE_AFTER_GROUP) * rng.randint(1, 4))
         else:
             parts.append(rng.choice(["[1, {\"a\": 2}]", "7", '"s"', "[]"]))
     text = rng.choice(["", " ", "\n"]).join(parts)
@@ -193,7 +198,7 @@ CORPUS = _corpus()
 def test_corpus_exercises_both_outcomes_and_both_errors():
     kinds = set()
     for t in CORPUS:
-        kind, val = _outcome(_parse_json_response_base, t)
+        kind, val = _outcome(_parse_json_response_base, t)[:2]
         kinds.add((kind, val if kind == "err" else None))
     assert ("ok", None) in kinds
     assert ("err", "Truncated JSON object") in kinds
@@ -252,10 +257,8 @@ def _work_new(text):
 
     def counting(t, start):
         nonlocal total
-        found = orig(t, start)
-        end = found[start]  # the scan stops at this brace's close, if any
-        total += (len(t) - start) if end == -1 else (end - start + 1)
-        return found
+        total += len(t) - start  # since #169 each scan reads t[start:]
+        return orig(t, start)
 
     reviewer._scan_braces = counting
     try:
@@ -263,6 +266,11 @@ def _work_new(text):
     finally:
         reviewer._scan_braces = orig
     return total
+
+
+def _quote_after_group_shape(n):
+    # F2iLLC/vigil#169 repro: '{w ', a matched '{x}', ' ', '\\', '"', ' '.
+    return '{w {x} \\" ' * n + TAIL
 
 
 def _work_base(text):
@@ -282,13 +290,104 @@ def _work_base(text):
 WORK = _work_new  # the bounded-work tests measure this implementation
 
 
-@pytest.mark.parametrize("shape", [_measured_shape, _mixed_shape])
-def test_brace_scan_work_is_linear(shape):
-    n = 400
-    small, big = WORK(shape(n)), WORK(shape(2 * n))
-    assert big <= 2.2 * small + 200, (small, big)
+def _linear_violation(work, shape, n=400):
+    """None if ``work`` grows linearly on ``shape``, else a description.
+
+    The single bound shared by the bounded-work tests and their anti-cases.
+    """
+    small, big = work(shape(n)), work(shape(2 * n))
+    if big > 2.2 * small + 200:
+        return f"superlinear growth: {small} -> {big}"
     # and the absolute amount is O(len): a few passes over the text at most
-    assert big <= 3 * len(shape(2 * n)), (big, len(shape(2 * n)))
+    if big > 3 * len(shape(2 * n)):
+        return f"more than 3 passes: {big} > 3 * {len(shape(2 * n))}"
+    return None
+
+
+@pytest.mark.parametrize(
+    "shape", [_measured_shape, _mixed_shape, _quote_after_group_shape]
+)
+def test_brace_scan_work_is_linear(shape):
+    assert _linear_violation(WORK, shape) is None
+
+
+def test_linear_bound_rejects_base_parser():
+    # Anti-case (#168): the pre-#156 parser is quadratic on the measured shape.
+    assert _linear_violation(_work_base, _measured_shape) is not None
+
+
+def test_quote_after_group_shape_still_returns_verdict():
+    assert _parse_json_response(_quote_after_group_shape(2000)) == json.loads(TAIL)
+
+
+# ---------------------------------------------------------------------------
+# #168: the other two #156 cost drivers -- raw_decode calls that must fail,
+# and characters the prose heuristic reads.
+# ---------------------------------------------------------------------------
+def _raw_decode_calls(text, monkeypatch):
+    calls = 0
+    orig = json.JSONDecoder.raw_decode
+
+    def counting(self, s, idx=0):
+        nonlocal calls
+        calls += 1
+        return orig(self, s, idx)
+
+    with monkeypatch.context() as m:
+        m.setattr(json.JSONDecoder, "raw_decode", counting)
+        _parse_json_response(text)
+    return calls
+
+
+def test_raw_decode_calls_do_not_grow(monkeypatch):
+    small = _raw_decode_calls(_measured_shape(200), monkeypatch)
+    big = _raw_decode_calls(_measured_shape(2000), monkeypatch)
+    assert small == big <= 3, (small, big)
+
+
+def test_raw_decode_bound_rejects_missing_object_start_guard(monkeypatch):
+    # Anti-case: without the _OBJECT_START guard every '{word' is decoded.
+    monkeypatch.setattr(reviewer, "_OBJECT_START", re.compile(""))
+    small = _raw_decode_calls(_measured_shape(200), monkeypatch)
+    big = _raw_decode_calls(_measured_shape(2000), monkeypatch)
+    assert not (small == big <= 3), (small, big)
+    assert big > 2000
+
+
+def _prose_reads(text, copying=False):
+    """Characters the prose heuristic reads (``span_end - pos`` per call).
+
+    With ``copying``, measure a deliberately copying variant that slices the
+    suffix ``text[pos + 1:]`` the way the pre-#156 parser did.
+    """
+    total = 0
+    orig = reviewer._object_like_unclosed
+
+    def counting(t, pos, nxt):
+        nonlocal total
+        if copying:
+            total += len(t[pos + 1:])
+        else:
+            total += (len(t) if nxt == -1 else nxt) - pos
+        return orig(t, pos, nxt)
+
+    reviewer._object_like_unclosed = counting
+    try:
+        _parse_json_response(text)
+    finally:
+        reviewer._object_like_unclosed = orig
+    return total
+
+
+def test_prose_heuristic_reads_are_linear():
+    assert _linear_violation(_prose_reads, _measured_shape) is None
+
+
+def test_prose_read_bound_rejects_suffix_copy():
+    def copying(text):
+        return _prose_reads(text, copying=True)
+
+    assert _linear_violation(copying, _measured_shape) is not None
 
 
 def test_measured_shape_still_returns_verdict():
