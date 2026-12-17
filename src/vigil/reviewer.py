@@ -32,9 +32,17 @@ MAX_RETRIES = 5
 INITIAL_BACKOFF = 5  # seconds
 
 
-def _matching_brace(text: str, start: int) -> int:
-    """Index of the brace closing the one at ``start`` (string-aware), or -1."""
-    depth = 0
+def _scan_braces(text: str, start: int) -> dict[int, int]:
+    """One string-aware pass from the brace at ``start``.
+
+    Maps every '{' seen outside a string to the index of its closing brace,
+    or -1 if it never closes; stops once the brace at ``start`` closes. Each
+    entry equals what a fresh scan from that brace would return: such a scan
+    also starts outside a string, so it walks the same states with depth
+    offset by a constant (F2iLLC/vigil#156).
+    """
+    matches: dict[int, int] = {}
+    stack: list[int] = []
     in_string = False
     escaped = False
     for i in range(start, len(text)):
@@ -49,17 +57,69 @@ def _matching_brace(text: str, start: int) -> int:
         elif ch == '"':
             in_string = True
         elif ch == "{":
-            depth += 1
+            stack.append(i)
         elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return i
-    return -1
+            matches[stack.pop()] = i
+            if not stack:
+                break
+    for pos in stack:
+        matches[pos] = -1
+    return matches
+
+
+def _matching_brace(text: str, start: int, cache: dict[int, int] | None = None) -> int:
+    """Index of the brace closing the one at ``start`` (string-aware), or -1.
+
+    With ``cache``, reuse a previous scan's answer when that scan saw this
+    brace outside a string; otherwise scan once and remember every brace.
+    """
+    if cache is None:
+        return _scan_braces(text, start)[start]
+    if start not in cache:
+        cache.update(_scan_braces(text, start))
+    return cache[start]
 
 
 _VERDICT_WORD = re.compile(
     r"\b(?:decision|findings|approve|request_changes|block)\b", re.IGNORECASE
 )
+# Whitespace, a bare word, then an optional ':' that makes it a key.
+_PROSE_WORD = re.compile(r"\s*([A-Za-z][A-Za-z0-9_-]*)(\s*:)?")
+# A JSON object's first token after '{' and JSON whitespace: a key or '}'.
+# Without it raw_decode must fail, so the parser skips the call; this matters
+# because each JSONDecodeError counts lines up to its position (#156).
+_OBJECT_START = re.compile(r'[ \t\n\r]*["}]')
+# Object-like markers used by the heuristic (a single quote is not JSON syntax).
+_OBJECT_MARKER = re.compile(r"[\"',\[\]]")
+
+_UNDECODED = object()
+
+
+def _decode_at(decoder: json.JSONDecoder, text: str, pos: int):
+    """``raw_decode`` at ``pos``, or ``_UNDECODED`` where it would raise."""
+    if not _OBJECT_START.match(text, pos + 1):
+        return _UNDECODED
+    try:
+        return decoder.raw_decode(text, pos)[0]
+    except json.JSONDecodeError:
+        return _UNDECODED
+
+
+def _object_like_unclosed(text: str, pos: int, nxt: int) -> bool:
+    """True if the unclosed brace at ``pos`` looks like an object, not prose.
+
+    ``nxt`` is the next '{' after ``pos`` or -1. Reads ``text`` in place, so the
+    cost is bounded by the span to ``nxt`` (the rule is spelled out in
+    ``_parse_json_response``).
+    """
+    word = _PROSE_WORD.match(text, pos + 1)
+    span_end = len(text) if nxt == -1 else nxt
+    return (
+        not word
+        or word.group(2) is not None
+        or _OBJECT_MARKER.search(text, pos + 1, span_end) is not None
+        or _VERDICT_WORD.search(text, pos + 1, span_end) is not None
+    )
 
 
 def _parse_json_response(text: str) -> dict:
@@ -95,28 +155,28 @@ def _parse_json_response(text: str) -> dict:
     # malformed unclosed verdict never falls through to a nested object and
     # becomes APPROVE (F2iLLC/vigil#141). The bare word alone is not enough:
     # the text after the brace, up to the next '{' (or the end), must also hold
-    # none of the JSON tokens '"', "'", ',', '[' or ']'; otherwise it is
+    # none of the object-like markers used by the heuristic, '"', "'", ',',
+    # '[' or ']' (a single quote is not JSON syntax); otherwise it is
     # object-like and raises (F2iLLC/vigil#147). That span must also hold no
     # verdict word ('decision', 'findings', 'approve', 'request_changes',
     # 'block' as a whole word, any case); otherwise it raises (F2iLLC/vigil#152).
+    #
+    # The scan is single-pass (F2iLLC/vigil#156): one string-aware scan records
+    # the matching close (or -1) of every brace it sees outside a string, and
+    # later braces reuse that answer; a brace a cached scan saw inside a string
+    # is rescanned from itself, so results match a fresh per-brace scan
+    # exactly. raw_decode is skipped at a brace where it must fail at its first
+    # token, and the prose check reads in place instead of copying the suffix.
     decoder = json.JSONDecoder()
+    matches: dict[int, int] = {}
     pos = text.find("{")
     while pos != -1:
-        try:
-            obj, _ = decoder.raw_decode(text, pos)
-        except json.JSONDecodeError:
-            end = _matching_brace(text, pos)
+        obj = _decode_at(decoder, text, pos)
+        if obj is _UNDECODED:
+            end = _matching_brace(text, pos, matches)
             if end == -1:
-                rest = text[pos + 1:].lstrip()
-                word = re.match(r"[A-Za-z][A-Za-z0-9_-]*", rest)
                 nxt = text.find("{", pos + 1)
-                span = text[pos + 1:] if nxt == -1 else text[pos + 1:nxt]
-                if (
-                    not word
-                    or re.match(r"\s*:", rest[word.end():])
-                    or re.search(r"[\"',\[\]]", span)
-                    or _VERDICT_WORD.search(span)
-                ):
+                if _object_like_unclosed(text, pos, nxt):
                     raise json.JSONDecodeError("Truncated JSON object", text, pos)
                 pos = text.find("{", pos + 1)
                 continue
