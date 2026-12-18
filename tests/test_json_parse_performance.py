@@ -468,3 +468,89 @@ def test_scan_braces_check_detects_corruption():
 
 def test_measured_shape_still_returns_verdict():
     assert _parse_json_response(_measured_shape(2000)) == json.loads(TAIL)
+
+
+# ---------------------------------------------------------------------------
+# #173: bound the range handed to the compiled patterns, beside the
+# materialized-character bound. An in-place scan to end-of-text on every brace
+# copies nothing yet is still quadratic.
+# ---------------------------------------------------------------------------
+class _RecordingPattern:
+    """Proxy for a compiled pattern recording the (endpos - pos) range scanned."""
+
+    def __init__(self, pattern, total):
+        self._pattern = pattern
+        self._total = total
+
+    def _record(self, string, pos, endpos):
+        end = len(string) if endpos is None else min(endpos, len(string))
+        self._total[0] += max(0, end - pos)
+
+    def match(self, string, pos=0, endpos=None):
+        # An anchored match reads only what it consumes, whatever endpos is.
+        m = self._pattern.match(string, pos, *(() if endpos is None else (endpos,)))
+        self._total[0] += 1 if m is None else max(1, m.end() - pos)
+        return m
+
+    def search(self, string, pos=0, endpos=None):
+        self._record(string, pos, endpos)
+        return self._pattern.search(string, pos, *(() if endpos is None else (endpos,)))
+
+
+_PROSE_PATTERNS = ("_PROSE_WORD", "_OBJECT_MARKER", "_VERDICT_WORD")
+
+
+def _unbounded_object_like_unclosed(text, pos, nxt):
+    """Non-copying variant that searches to end-of-text on every brace.
+
+    Same in-place reads as the real function but with no ``span_end`` bound.
+    Looks up the patterns on ``reviewer`` at call time so they are recorded.
+    """
+    word = reviewer._PROSE_WORD.match(text, pos + 1)
+    span_end = len(text) if nxt == -1 else nxt
+
+    def hit(pattern):  # scans to end-of-text, then discards hits past span_end
+        m = pattern.search(text, pos + 1, len(text))
+        return m is not None and m.start() < span_end
+
+    return (
+        not word
+        or word.group(2) is not None
+        or hit(reviewer._OBJECT_MARKER)
+        or hit(reviewer._VERDICT_WORD)
+    )
+
+
+def _prose_scanned(text, variant=None):
+    """Sum of (endpos - pos) handed to the prose patterns by the heuristic."""
+    total = [0]
+    originals = {name: getattr(reviewer, name) for name in _PROSE_PATTERNS}
+    orig_fn = reviewer._object_like_unclosed
+    try:
+        for name, pat in originals.items():
+            setattr(reviewer, name, _RecordingPattern(pat, total))
+        if variant is not None:
+            reviewer._object_like_unclosed = variant
+        _parse_json_response(text)
+    finally:
+        reviewer._object_like_unclosed = orig_fn
+        for name, pat in originals.items():
+            setattr(reviewer, name, pat)
+    return total[0]
+
+
+def test_prose_heuristic_scanned_range_is_linear():
+    assert _linear_violation(_prose_scanned, _measured_shape) is None
+
+
+def test_scanned_range_bound_rejects_unbounded_scan_that_copies_nothing():
+    def scanned(text):
+        return _prose_scanned(text, variant=_unbounded_object_like_unclosed)
+
+    def materialized(text):
+        return _prose_reads(text, variant=_unbounded_object_like_unclosed)
+
+    # The new bound catches it ...
+    assert _linear_violation(scanned, _measured_shape) is not None
+    # ... while the materialized-character bound sees nothing wrong.
+    assert _linear_violation(materialized, _measured_shape) is None
