@@ -354,22 +354,65 @@ def test_raw_decode_bound_rejects_missing_object_start_guard(monkeypatch):
     assert big > 2000
 
 
-def _prose_reads(text, copying=False):
-    """Characters the prose heuristic reads (``span_end - pos`` per call).
+class _CountingStr(str):
+    """A ``str`` that counts characters actually materialized by slicing.
 
-    With ``copying``, measure a deliberately copying variant that slices the
-    suffix ``text[pos + 1:]`` the way the pre-#156 parser did.
+    Indexing with an int (``s[i]``) behaves normally and is not counted:
+    reading a single character in place is O(1) and is how the real
+    implementation (regex ``match``/``search`` with start/end positions)
+    reads ``text``. Slicing (``s[a:b]``) allocates a new string of the
+    sliced length, which is exactly the copy a quadratic implementation
+    would perform; its length is added to ``counter[0]``.
+    """
+
+    def __new__(cls, value, counter=None):
+        self = str.__new__(cls, value)
+        self._counter = counter if counter is not None else [0]
+        return self
+
+    def __getitem__(self, item):
+        result = str.__getitem__(self, item)
+        if isinstance(item, slice):
+            self._counter[0] += len(result)
+        return result
+
+
+def _copying_object_like_unclosed(text, pos, nxt):
+    """A deliberately copying variant of ``_object_like_unclosed``.
+
+    Slices the suffix the way the pre-#156 parser did (see
+    ``_parse_json_response_base`` above), instead of reading ``text`` in
+    place with start/end-bounded regex calls.
+    """
+    rest = text[pos + 1:].lstrip()
+    word = re.match(r"[A-Za-z][A-Za-z0-9_-]*", rest)
+    span = text[pos + 1:] if nxt == -1 else text[pos + 1:nxt]
+    return (
+        not word
+        or re.match(r"\s*:", rest[word.end():]) is not None
+        or re.search(r"[\"',\[\]]", span) is not None
+        or _VERDICT_WORD_BASE.search(span) is not None
+    )
+
+
+def _prose_reads(text, variant=None):
+    """Characters actually materialized by the prose heuristic, per call.
+
+    Runs the real (or, with ``variant``, a deliberately altered) implementation
+    on a ``_CountingStr`` so the measurement reflects what the code under test
+    actually slices, not a formula computed from its call arguments.
     """
     total = 0
     orig = reviewer._object_like_unclosed
+    impl = variant or orig
 
     def counting(t, pos, nxt):
         nonlocal total
-        if copying:
-            total += len(t[pos + 1:])
-        else:
-            total += (len(t) if nxt == -1 else nxt) - pos
-        return orig(t, pos, nxt)
+        counter = [0]
+        ct = _CountingStr(t, counter)
+        result = impl(ct, pos, nxt)
+        total += counter[0]
+        return result
 
     reviewer._object_like_unclosed = counting
     try:
@@ -385,9 +428,42 @@ def test_prose_heuristic_reads_are_linear():
 
 def test_prose_read_bound_rejects_suffix_copy():
     def copying(text):
-        return _prose_reads(text, copying=True)
+        return _prose_reads(text, variant=_copying_object_like_unclosed)
 
     assert _linear_violation(copying, _measured_shape) is not None
+
+
+# ---------------------------------------------------------------------------
+# #171: a direct per-entry check that ``_scan_braces`` agrees with a fresh
+# brute-force scan (each brace answered by an independent oracle scan),
+# with an anti-case showing the check can detect a corrupted result.
+# ---------------------------------------------------------------------------
+def _brute_force_scan_braces(text, start):
+    """Oracle: every brace at/after ``start``, each via an isolated fresh scan."""
+    matches = {}
+    i = text.find("{", start)
+    while i != -1:
+        matches[i] = _matching_brace_base(text, i)
+        i = text.find("{", i + 1)
+    return matches
+
+
+@pytest.mark.parametrize("text", NAMED_CASES + _VERDICTS + _TRUNCATED + _QUOTE_AFTER_GROUP)
+def test_scan_braces_matches_brute_force_oracle(text):
+    start = text.find("{")
+    if start == -1:
+        pytest.skip("no brace in this case")
+    assert reviewer._scan_braces(text, start) == _brute_force_scan_braces(text, start)
+
+
+def test_scan_braces_check_detects_corruption():
+    # Anti-case: a corrupted _scan_braces result must disagree with the oracle.
+    text = TAIL
+    start = text.find("{")
+    corrupted = dict(reviewer._scan_braces(text, start))
+    some_key = next(iter(corrupted))
+    corrupted[some_key] = (corrupted[some_key] or 0) + 999
+    assert corrupted != _brute_force_scan_braces(text, start)
 
 
 def test_measured_shape_still_returns_verdict():
